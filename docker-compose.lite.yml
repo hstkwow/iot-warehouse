@@ -29,7 +29,7 @@ services:
       mysql:
         condition: service_healthy
     working_dir: /app
-    command: ["sh", "-c", "java $$sJAVA_OPTS -jar /app/app.jar"]
+    command: ["sh", "-c", "java $$JAVA_OPTS -jar /app/app.jar"]
     volumes:
       - ./backend/app.jar:/app/app.jar:ro
     environment:

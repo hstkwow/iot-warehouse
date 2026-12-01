@@ -1,280 +1,105 @@
-# 应急智慧仓储系统安装使用说明
+# 应急智慧仓储系统 · IoT Warehouse
 
-此仓库是四个子项目的源码汇总快照。本地密钥、数据库数据、依赖目录和构建产物未上传；原有子项目的 Git 历史不包含在此快照中。
+面向应急物资仓库的本科毕业设计。系统使用 ESP32-S3 采集仓内环境数据，通过 MQTT 接入 Spring Boot 后端，将 RFID 出入库、库存预警和设备管理集中到 Web 管理端与微信小程序。
 
-启动前将 `.env.example` 复制为 `.env` 并填写自己的配置。百度语音凭据已清空，使用语音服务前需在本地配置 `hardware/include/config.h`，不要提交真实凭据。
+**技术栈**：Java 17 · Spring Boot 3.5 · MyBatis · MySQL 8 · MQTT / Eclipse Paho · Vue 2 · Element UI · ECharts · 微信小程序 · ESP32-S3 / PlatformIO
 
-本项目是一套面向应急物资场景的物联网仓储系统，包含以下 4 个部分：
+## 核心功能
 
-- 后端：Spring Boot 3 + MyBatis + MySQL，负责用户认证、设备管理、库存管理、告警处理、统计分析和 MQTT 消息接入。
-- 前端：Vue 2 + Element UI，提供仓储管理后台。
-- 硬件端：ESP32-S3 + 传感器 + RFID，用于环境监测、状态上报和出入库识别。
-- 小程序：微信小程序端，用于移动访问部分业务接口。
+| 场景 | 系统实现 |
+| --- | --- |
+| 环境监测 | 设备上报传感器数据，后端提供最新值、历史记录和时间范围查询。Web 端支持趋势分析与大屏展示。 |
+| 设备联动 | 管理端配置告警阈值、切换模式或下发控制指令，后端通过 MQTT 转发至设备。 |
+| RFID 出入库 | 为物资预登记写卡，接收设备的刷卡事件，根据物资状态更新库存明细并生成出入库流水。 |
+| 库存预警 | 按库存规则发现不足和积压，通过事件和定时任务扫描，支持告警更新、恢复和人工处理。 |
+| 日常管理 | 管理物资分类、档案和库位，查看库存汇总、告警和出入库趋势。后端使用 JWT 校验登录状态，并对设备操作进行权限检查。 |
 
-## 1. 项目目录
+## 系统架构
+
+```mermaid
+flowchart LR
+    Device["ESP32-S3 · 传感器 / RFID"]
+    Broker["MQTT Broker"]
+    API["Spring Boot · REST API"]
+    DB[("MySQL")]
+    Cache["传感器实时缓存"]
+    Web["Vue Web 管理端"]
+    Mobile["微信小程序"]
+
+    Device -->|"上报数据与事件"| Broker
+    Broker -->|"device/+/data"| API
+    API -->|"device/{deviceId}/cmd"| Broker
+    Broker -->|"控制与阈值配置"| Device
+    Web --> API
+    Mobile --> API
+    API --> DB
+    API --> Cache
+```
+
+## 后端实现
+
+- **最新值与历史数据**：`MqttListener` 接收设备上报，`SensorRealtimeCache` 保存最新读数。历史写库根据读数变化和最小写入间隔判断，查询最新值和查询历史记录走各自的数据来源。
+- **RFID 状态流转**：`RfidWriteCache` 保存写卡预登记信息。后端收到 RFID 事件后关联物资，处理库存状态并记录操作流水。
+- **库存告警**：`StockAlarmScanner` 负责定时检查，Spring 事件触发相关库存检查。`WmsStockItemServiceImpl` 执行库存统计和告警状态更新。
+
+## 目录结构
 
 ```text
 iot-warehouse/
-├── backend/      # Spring Boot 后端
-├── frontend/     # Vue 管理端
-├── hardware/     # ESP32-S3 固件工程
-├── miniapp/      # 微信小程序
-├── init.sql      # 初始化数据库脚本
-└── docker-compose.lite.yml
+├── backend/                 # Spring Boot API、MyBatis Mapper、MQTT 接入
+├── frontend/                # Vue Web 管理端、数据大屏、Nginx 配置
+├── miniapp/                 # 微信小程序
+├── hardware/                # ESP32-S3 固件与 PlatformIO 配置
+├── docker-compose.lite.yml  # MySQL、后端 JAR 和 Web 静态站点
+└── init.sql                 # MySQL 初始化脚本
 ```
 
-## 2. 功能概览
+后端入口可从 [MQTT 监听器](backend/src/main/java/com/hstk/iot_warehouse/component/MqttListener.java) 和 [库存告警扫描器](backend/src/main/java/com/hstk/iot_warehouse/component/StockAlarmScanner.java) 开始阅读。
 
-- 用户登录与权限控制
-- 设备管理与设备配置下发
-- 温湿度、烟雾、气压、光照等环境数据监测
-- RFID 物资入库、出库、盘点
-- 库存不足与库存积压告警
-- 统计看板与历史数据查询
+## 本地运行
 
-## 3. 环境要求
+完整的 Docker 部署、本地开发及排错步骤见 [部署指南](DEPLOYMENT.md)。
 
-按使用方式准备环境：
+### 1. 准备环境
 
-- Docker 部署：Docker、Docker Compose
-- 本地开发后端：JDK 17
-- 本地开发前端：Node.js 18 及以上、npm
-- 硬件编译烧录：PlatformIO、ESP32-S3 开发板
-- 小程序调试：微信开发者工具
+- 使用 JDK 17、Maven、Node.js 18 和 Docker Compose。
+- 仓库附带的 `init.sql` 只初始化表结构。首次登录前，请在本地数据库的 `sys_user` 表创建测试账号。当前登录逻辑直接比较密码，演示服务应部署在本机或隔离环境。
+- 准备一个后端容器可访问的 MQTT Broker。在 `backend/src/main/resources/application.yml` 中设置 `mqtt.broker.url`，并让固件连接同一 Broker。当前 Compose 文件包含 MySQL、后端和 Nginx，Broker 需单独启动。
+- 将根目录的 `.env.example` 复制为 `.env`，设置 `DB_URL`、`DB_USERNAME`、`DB_PASSWORD` 和 `JWT_SECRET`。容器中的 JDBC 地址应使用 Compose 服务名 `mysql`，数据库名称与 Compose 的 `MYSQL_DATABASE` 一致。使用图片上传时还需配置 `OSS_ENDPOINT`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET` 和 `OSS_BUCKET_NAME`。
 
-## 4. 快速开始
+### 2. 构建并启动 Web 和后端
 
-### 4.1 Docker 一体化部署
-
-当前 [docker-compose.lite.yml](docker-compose.lite.yml) 不是直接源码构建，而是挂载已经生成好的后端 Jar 和前端静态资源，因此需要先执行一次构建。
-
-#### 第一步：准备根目录环境变量
-
-在项目根目录创建或修改 `.env`，至少包含以下配置：
-
-```env
-DB_URL=jdbc:mysql://mysql:3306/iot_warehouse?useSSL=false&serverTimezone=Asia/Shanghai&characterEncoding=UTF-8&allowPublicKeyRetrieval=true
-DB_USERNAME=root
-DB_PASSWORD=root
-JWT_SECRET=change-this-secret
-JWT_EXPIRATION_MS=86400000
-OSS_ENDPOINT=https://oss-cn-beijing.aliyuncs.com
-OSS_ACCESS_KEY_ID=
-OSS_ACCESS_KEY_SECRET=
-OSS_BUCKET_NAME=iot-warehouse
-```
-
-说明：
-
-- `DB_URL` 在 Docker 内要使用主机名 `mysql`，不要写成 `localhost`。
-- 如果暂时不使用阿里云 OSS，可先保留空值，但相关上传能力可能不可用。
-
-#### 第二步：构建后端 Jar
+在仓库根目录执行。Compose 使用预构建产物，部署前先生成 JAR 和 Web 静态文件。
 
 ```bash
-cd backend
-./mvnw clean package -DskipTests
-cp target/iot_warehouse-0.0.1-SNAPSHOT.jar app.jar
-```
-
-#### 第三步：构建前端静态资源
-
-```bash
-cd frontend
-npm install
-npm run build
-```
-
-#### 第四步：启动服务
-
-```bash
+(cd backend && mvn -DskipTests package)
+cp backend/target/iot_warehouse-0.0.1-SNAPSHOT.jar backend/app.jar
+(cd frontend && npm ci && VUE_APP_API_BASE_URL=/api npm run build)
 docker compose -f docker-compose.lite.yml up -d
 ```
 
-启动完成后访问：
+Web 入口为 `http://localhost`，后端映射至 `http://localhost:8080`。Nginx 将 Web 的 `/api/` 请求转发到后端。MySQL 在首次初始化空数据卷时执行 `init.sql`。
 
-- 管理后台：http://localhost
-- 后端接口：http://localhost:8080
-- MySQL：localhost:3306
+### 3. 接入小程序与硬件
 
-查看运行状态：
+- **小程序**：用微信开发者工具导入 `miniapp/`，选择自己的 AppID，在 `miniprogram/util/config.js` 配置可访问的 API 地址，按 `miniprogram/package.json` 安装依赖后构建 npm。
+- **硬件**：用 PlatformIO 打开 `hardware/`，选择 `esp32-s3-n16r8` 环境。按 [部署指南](DEPLOYMENT.md#7-硬件端接入说明) 准备本地固件配置，根据实际连线和串口调整并烧录。可先用 MQTT 客户端查看设备上报，再到管理端验证读数和告警。
 
-```bash
-docker compose -f docker-compose.lite.yml ps
-```
+## 常用接口
 
-停止服务：
+以下为直接访问后端时的路径。业务接口需要先登录。
 
-```bash
-docker compose -f docker-compose.lite.yml down
-```
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| POST | `/login` | 账号登录 |
+| GET | `/devices` | 查询设备 |
+| POST | `/devices/{deviceId}/cmd` | 下发设备指令 |
+| GET | `/sensor-data/latest` | 查询最新传感器数据 |
+| POST | `/stock/prepare-write` | RFID 写卡预登记 |
+| GET | `/stock/summary` | 查看库存汇总 |
+| PUT | `/alarms/{alarmId}/resolve` | 处理告警 |
+| GET | `/stats/dashboard` | 获取看板统计 |
 
-如果希望同时删除数据库卷：
+## 数据模型
 
-```bash
-docker compose -f docker-compose.lite.yml down -v
-```
-
-### 4.2 本地开发启动
-
-适合前后端分别调试。
-
-#### 第一步：启动 MySQL
-
-可以直接使用 Docker 只启动数据库：
-
-```bash
-docker compose -f docker-compose.lite.yml up -d mysql
-```
-
-首次启动时会自动执行 [init.sql](init.sql) 初始化库表。此版本不包含业务数据和用户记录。
-
-#### 第二步：启动后端
-
-后端默认读取 [backend/src/main/resources/application.yml](backend/src/main/resources/application.yml) 中的配置，并额外尝试加载根目录的 `local-secrets.properties`。
-
-```bash
-cd backend
-./mvnw spring-boot:run
-```
-
-默认地址：
-
-- 后端接口：http://localhost:8080
-
-说明：
-
-- 本地启动时，数据库地址默认是 `jdbc:mysql://localhost:3306/iot_warehouse...`。
-- 如需覆盖数据库、JWT、OSS 等配置，可在启动前设置环境变量，或修改 `local-secrets.properties`。
-- 后端默认连接公共 MQTT Broker `broker.emqx.io:1883`。
-
-#### 第三步：启动前端
-
-```bash
-cd frontend
-npm install
-npm run serve
-```
-
-默认访问地址：
-
-- 前端开发服务：http://localhost:7010
-
-前端开发环境默认直连 `http://localhost:8080`，生产构建默认走 `/api` 反向代理，详见 [frontend/src/config.js](frontend/src/config.js) 和 [frontend/nginx.lite.conf](frontend/nginx.lite.conf)。
-
-## 5. 首次使用账号
-
-此版本的初始化脚本仅包含表结构，不包含演示账号。首次使用前请自行初始化管理员账号，并填入自己的测试数据。
-
-## 6. 初始化后建议的使用流程
-
-推荐按以下顺序体验系统：
-
-1. 使用管理员账号登录管理后台。
-2. 在物资分类、物资档案、库位管理页面确认基础数据。
-3. 在设备管理页面检查默认设备是否在线。
-4. 在设备配置页面为设备设置温湿度、烟雾等阈值。
-5. 通过硬件设备上报传感器数据，确认首页看板和历史记录可见。
-6. 使用 RFID 标签进行入库、出库或盘点，观察库存变化和流水记录。
-7. 在告警页面查看设备告警和库存告警处理结果。
-
-## 7. 硬件端接入说明
-
-硬件工程位于 [hardware](hardware)，使用 PlatformIO 构建。
-
-编译烧录示例：
-
-```bash
-cd hardware
-pio run
-pio run -t upload
-pio device monitor
-```
-
-接入前请重点检查：
-
-- 开发板型号与串口配置是否匹配 [hardware/platformio.ini](hardware/platformio.ini)。
-- Wi-Fi、MQTT、第三方语音服务等参数是否符合当前环境。
-- 设备上报主题与后端订阅主题保持一致。
-
-当前后端订阅主题为 `device/+/data`，并向 `device/{deviceId}/cmd` 下发控制或配置指令。
-
-说明：设备端存在写死在源码中的环境相关配置，部署到新环境前应先检查 [hardware/include/config.h](hardware/include/config.h)，将其中的网络和第三方服务参数替换为你自己的配置。
-
-## 8. 微信小程序说明
-
-小程序工程位于 [miniapp](miniapp)，建议使用微信开发者工具导入 [miniapp/project.config.json](miniapp/project.config.json)。
-
-注意事项：
-
-- 在 `miniapp/miniprogram` 中执行 `npm install`，然后在微信开发者工具中执行“构建 npm”。
-- 小程序接口基地址写在 [miniapp/miniprogram/util/config.js](miniapp/miniprogram/util/config.js)。
-- 当前默认地址为一个固定公网 HTTP 地址，迁移部署后必须改成你自己的服务地址。
-- 真机调试或正式发布通常要求 HTTPS 域名，并在微信公众平台后台配置合法域名。
-
-## 9. 常见问题
-
-### 9.1 Docker 启动后后端容器报找不到 Jar
-
-原因：Compose 挂载的是 `backend/app.jar`，而不是 `target` 目录下的打包结果。
-
-处理：重新执行后端打包并复制 Jar。
-
-```bash
-cd backend
-./mvnw clean package -DskipTests
-cp target/iot_warehouse-0.0.1-SNAPSHOT.jar app.jar
-```
-
-### 9.2 前端页面能打开，但接口全部 404 或 502
-
-优先检查：
-
-- 后端是否正常运行在 8080 端口。
-- Docker 部署时前端是否通过 `/api` 转发到 `backend:8080`。
-- 本地开发时前端是否仍指向错误的接口地址。
-
-### 9.3 修改 init.sql 后数据没有变化
-
-原因：MySQL 容器首次初始化后会保留数据卷，后续不会再次执行初始化脚本。
-
-处理：
-
-```bash
-docker compose -f docker-compose.lite.yml down -v
-docker compose -f docker-compose.lite.yml up -d
-```
-
-### 9.4 小程序请求失败
-
-优先检查：
-
-- [miniapp/miniprogram/util/config.js](miniapp/miniprogram/util/config.js) 中的接口地址是否正确。
-- 微信开发者工具是否关闭了域名校验。
-- 真机环境是否已配置合法 HTTPS 域名。
-
-### 9.5 设备在线但没有数据
-
-优先检查：
-
-- 设备是否成功连接到 MQTT Broker。
-- 上报主题是否为 `device/{deviceId}/data` 形式。
-- 设备 ID 是否与系统中的设备编号一致。
-- 后端日志中是否存在 MQTT 消息接收或解析异常。
-
-## 10. 生产部署建议
-
-- 将默认账号密码改为强密码。
-- 将 JWT 密钥改为高强度随机值。
-- 不要继续使用演示环境里的硬编码第三方服务参数。
-- 将公共 MQTT Broker 替换为自建或受控 Broker。
-- 为 MySQL 做独立备份和持久化。
-- 为前后端配置反向代理、域名和 HTTPS。
-
-## 11. 相关入口
-
-- 后端说明：[backend/README.md](backend/README.md)
-- 后端配置：[backend/src/main/resources/application.yml](backend/src/main/resources/application.yml)
-- 前端配置：[frontend/src/config.js](frontend/src/config.js)
-- Docker 编排：[docker-compose.lite.yml](docker-compose.lite.yml)
-- 数据初始化脚本：[init.sql](init.sql)
+MySQL 包含 12 张业务表。物联网侧保存设备、设备授权、阈值配置、传感器历史、开关控制日志和告警。仓储侧保存物资分类、物资档案、库位、RFID 实物库存及出入库流水，系统用户独立存储。
